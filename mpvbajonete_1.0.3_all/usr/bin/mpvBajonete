@@ -1,0 +1,1727 @@
+#!/usr/bin/env python3
+
+import argparse
+import ast
+import configparser
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import stat
+import tempfile
+import unicodedata
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+
+APP_NAME = "mpvBajonete"
+APP_VERSION = "1.0.3"
+INSTALL_BIN_DIR = Path.home() / ".local" / "bin"
+OUTPUT_BIN_DIR = INSTALL_BIN_DIR
+
+
+def get_user_desktop_dir():
+    config_dir = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    config_file = config_dir / "user-dirs.dirs"
+    try:
+        for line in config_file.read_text(encoding="utf-8").splitlines():
+            if line.startswith("XDG_DESKTOP_DIR="):
+                value = line.partition("=")[2].strip().strip('"')
+                value = value.replace("${HOME}", str(Path.home())).replace(
+                    "$HOME", str(Path.home())
+                )
+                return Path(value).expanduser()
+    except OSError:
+        pass
+    return Path.home() / "Desktop"
+
+
+OUTPUT_DESKTOP_DIR = get_user_desktop_dir()
+CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+CATALOG_PATH = CONFIG_HOME / "mpvBajonete" / "launchers.json"
+SETTINGS_PATH = CONFIG_HOME / "mpvBajonete" / "settings.json"
+CATALOG_SCHEMA_VERSION = 2
+LEGACY_CATALOG_SCHEMA_VERSION = 1
+LAUNCHER_ENTRY_FIELDS = ("name", "url", "link_type", "mode", "video", "subtitles", "slug")
+CATALOG_LOCATION_FIELDS = ("bin_dir", "desktop_dir")
+PLAYER_CONFIG_FIELDS = (
+    "name",
+    "slug",
+    "url",
+    "link_type",
+    "mode",
+    "video",
+    "subtitles",
+    "mpv_options",
+)
+YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}
+VIDEO_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{11}$")
+PLAYLIST_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{2,128}$")
+
+
+def validate_settings(settings):
+    if not isinstance(settings, dict) or set(settings) != {"bin_dir", "desktop_dir"}:
+        raise ValueError("Las preferencias de carpetas no tienen el formato esperado.")
+
+    validated = {}
+    for key in ("bin_dir", "desktop_dir"):
+        value = settings[key]
+        if not isinstance(value, (str, os.PathLike)):
+            raise ValueError(f"La carpeta {key} no es válida.")
+        try:
+            path = Path(value).expanduser()
+        except (TypeError, ValueError, OSError) as error:
+            raise ValueError(f"La carpeta {key} no es válida.") from error
+        if not path.is_absolute():
+            raise ValueError(f"La carpeta {key} debe ser absoluta.")
+        validated[key] = path
+    return validated
+
+
+def load_settings(
+    settings_path=SETTINGS_PATH, bin_dir=OUTPUT_BIN_DIR, desktop_dir=OUTPUT_DESKTOP_DIR
+):
+    defaults = {"bin_dir": Path(bin_dir), "desktop_dir": Path(desktop_dir)}
+    try:
+        content = Path(settings_path).read_text(encoding="utf-8")
+        settings = json.loads(content)
+        return validate_settings(settings)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return defaults
+
+
+def save_settings(settings, settings_path=SETTINGS_PATH):
+    settings_path = Path(settings_path)
+    validated = validate_settings(settings)
+    serialized = json.dumps(
+        {key: str(path) for key, path in validated.items()},
+        ensure_ascii=False,
+        indent=2,
+    ) + "\n"
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{settings_path.name}.", dir=settings_path.parent
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            output.write(serialized)
+            output.flush()
+            os.fsync(output.fileno())
+        os.chmod(temporary_path, 0o600)
+        os.replace(temporary_path, settings_path)
+    finally:
+        try:
+            temporary_path.unlink()
+        except FileNotFoundError:
+            pass
+    return validated
+
+
+PLAYER_TEMPLATE = r'''#!/usr/bin/env python3
+
+import fcntl
+import json
+import os
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk
+
+
+CONFIG = json.loads(__CONFIG_JSON__)
+PLAYER_NAME = CONFIG["name"]
+SLUG = CONFIG["slug"]
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+WINDOW_SCRIPT = os.path.join(SCRIPT_DIR, f"{SLUG}-close-to-tray.lua")
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR", tempfile.gettempdir())
+SOCKET_PATH = os.path.join(RUNTIME_DIR, f"mpvB-{SLUG}-{os.getuid()}.sock")
+LOCK_PATH = os.path.join(RUNTIME_DIR, f"mpvB-{SLUG}-{os.getuid()}.lock")
+
+
+class TrayPlayer:
+    def __init__(self, process):
+        self.process = process
+        self.icon = Gtk.StatusIcon.new_from_icon_name("mpvBajonete")
+        self.icon.set_tooltip_text(f"{PLAYER_NAME} — cargando…")
+        self.icon.connect("activate", self.open_player)
+
+        self.menu = Gtk.Menu()
+        self.add_item("Abrir reproductor", self.open_player)
+        self.add_item("Pausar / reanudar", self.toggle_pause)
+        if CONFIG["link_type"] == "playlist":
+            self.add_item("Canción anterior", self.previous_track)
+            self.add_item("Siguiente canción", self.next_track)
+        self.menu.append(Gtk.SeparatorMenuItem())
+        self.add_item("Bajar volumen", self.volume_down)
+        self.add_item("Subir volumen", self.volume_up)
+        self.add_item("Silenciar / activar sonido", self.toggle_mute)
+        self.menu.append(Gtk.SeparatorMenuItem())
+        self.add_item("Detener reproducción y salir", self.quit_player)
+        self.menu.show_all()
+        self.icon.connect("popup-menu", self.show_menu)
+        GLib.timeout_add_seconds(1, self.check_player)
+
+    def add_item(self, label, callback):
+        item = Gtk.MenuItem.new_with_label(label)
+        item.connect("activate", callback)
+        self.menu.append(item)
+
+    def send_command(self, command, wait_for_reply=False):
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(1)
+                client.connect(SOCKET_PATH)
+                client.sendall(json.dumps({"command": command}).encode() + b"\n")
+                if wait_for_reply:
+                    response = b""
+                    while b"\n" not in response:
+                        chunk = client.recv(4096)
+                        if not chunk:
+                            break
+                        response += chunk
+                    if response:
+                        return json.loads(response.splitlines()[0])
+        except (OSError, json.JSONDecodeError):
+            return None
+        return None
+
+    def open_player(self, *_args):
+        self.send_command(["set_property", "show-in-taskbar", True], wait_for_reply=True)
+        self.send_command(["set_property", "window-minimized", False])
+
+    def toggle_pause(self, *_args):
+        self.send_command(["cycle", "pause"])
+
+    def previous_track(self, *_args):
+        self.send_command(["playlist-prev"])
+
+    def next_track(self, *_args):
+        self.send_command(["playlist-next"])
+
+    def volume_down(self, *_args):
+        self.send_command(["add", "volume", -5])
+
+    def volume_up(self, *_args):
+        self.send_command(["add", "volume", 5])
+
+    def toggle_mute(self, *_args):
+        self.send_command(["cycle", "mute"])
+
+    def quit_player(self, *_args):
+        self.send_command(["quit"])
+        Gtk.main_quit()
+
+    def show_menu(self, _icon, button, activate_time):
+        self.menu.popup(None, None, None, None, button, activate_time)
+
+    def check_player(self):
+        if self.process.poll() is not None:
+            Gtk.main_quit()
+            return GLib.SOURCE_REMOVE
+        response = self.send_command(["get_property", "media-title"], wait_for_reply=True)
+        title = response.get("data") if response and response.get("error") == "success" else None
+        if not title:
+            title = PLAYER_NAME
+        title = " ".join(str(title).split())
+        if len(title) > 120:
+            title = title[:117] + "…"
+        self.icon.set_tooltip_text(f"{PLAYER_NAME} — {title}")
+        return GLib.SOURCE_CONTINUE
+
+
+def show_error(message):
+    dialog = Gtk.MessageDialog(
+        message_type=Gtk.MessageType.ERROR,
+        buttons=Gtk.ButtonsType.CLOSE,
+        text=message,
+    )
+    dialog.run()
+    dialog.destroy()
+
+
+def stop_process(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def main():
+    Gtk.init([])
+    mpv_path = shutil.which("mpv")
+    ytdlp_path = shutil.which("yt-dlp")
+    if not mpv_path or not ytdlp_path:
+        show_error("Se necesitan mpv y yt-dlp instalados para reproducir YouTube.")
+        return
+
+    os.makedirs(RUNTIME_DIR, exist_ok=True)
+    lock_file = open(LOCK_PATH, "a")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        show_error(f"{PLAYER_NAME} ya está abierto en la bandeja del sistema.")
+        return
+
+    if os.path.exists(SOCKET_PATH):
+        try:
+            os.unlink(SOCKET_PATH)
+        except OSError:
+            pass
+
+    player_args = [
+        mpv_path,
+        "--force-window=yes",
+        f"--script={WINDOW_SCRIPT}",
+        f"--input-ipc-server={SOCKET_PATH}",
+        f"--script-opts=ytdl_hook-ytdl_path={ytdlp_path}",
+        *CONFIG["mpv_options"],
+        CONFIG["url"],
+    ]
+    try:
+        process = subprocess.Popen(
+            player_args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as error:
+        show_error(f"No se pudo iniciar mpv: {error}")
+        return
+
+    for _ in range(50):
+        if os.path.exists(SOCKET_PATH):
+            break
+        if process.poll() is not None:
+            show_error("mpv no pudo iniciar la reproducción de YouTube.")
+            return
+        time.sleep(0.1)
+    else:
+        stop_process(process)
+        show_error("mpv no creó su canal de control.")
+        return
+
+    try:
+        TrayPlayer(process)
+        Gtk.main()
+    finally:
+        stop_process(process)
+        try:
+            os.unlink(SOCKET_PATH)
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def validate_name(name):
+    name = name.strip()
+    if not name:
+        raise ValueError("Escribe un nombre para el lanzador.")
+    if len(name) > 80:
+        raise ValueError("El nombre del lanzador no puede superar 80 caracteres.")
+    if any(ord(character) < 32 or ord(character) == 127 for character in name):
+        raise ValueError("El nombre no puede contener caracteres de control.")
+    return name
+
+
+def safe_slug(name):
+    normalized = unicodedata.normalize("NFKD", name)
+    ascii_name = normalized.encode("ascii", "ignore").decode("ascii").lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_name).strip("-")
+    if not slug:
+        slug = f"reproductor-{hashlib.sha256(name.encode('utf-8')).hexdigest()[:8]}"
+    return slug[:48].rstrip("-") or "reproductor"
+
+
+def classify_youtube_url(url):
+    url = url.strip()
+    if not url or len(url) > 2048:
+        raise ValueError("Pega una URL válida de YouTube.")
+    try:
+        parsed = urlsplit(url)
+        hostname = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("La URL no tiene un formato válido.") from error
+
+    if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password or port is not None:
+        raise ValueError("Usa un enlace HTTP o HTTPS de YouTube, sin usuario ni puerto.")
+    if hostname not in YOUTUBE_HOSTS and hostname != "youtu.be":
+        raise ValueError("El enlace debe pertenecer a youtube.com o youtu.be.")
+
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    list_ids = query.get("list", [])
+    path_parts = [part for part in parsed.path.split("/") if part]
+    if list_ids:
+        list_id = list_ids[0]
+        playlist_path = parsed.path.rstrip("/") in {"/playlist", "/watch", ""}
+        short_link = hostname == "youtu.be" and len(path_parts) == 1
+        if PLAYLIST_ID_PATTERN.fullmatch(list_id) and (playlist_path or short_link):
+            return "playlist"
+
+    video_id = None
+    if hostname == "youtu.be" and len(path_parts) == 1:
+        video_id = path_parts[0]
+    elif parsed.path.rstrip("/") == "/watch":
+        video_id = query.get("v", [None])[0]
+    elif len(path_parts) == 2 and path_parts[0] in {"shorts", "live", "embed"}:
+        video_id = path_parts[1]
+
+    if video_id and VIDEO_ID_PATTERN.fullmatch(video_id):
+        return "video"
+    raise ValueError("No se reconoció un video individual ni una playlist de YouTube.")
+
+
+def build_mpv_options(link_type, mode, video_enabled, subtitles_enabled):
+    if link_type == "playlist":
+        if mode not in {"shuffle_once", "repeat_playlist"}:
+            raise ValueError("Para una playlist elige Aleatorio o Repetir lista.")
+    elif link_type == "video":
+        if mode != "once":
+            raise ValueError("Para un video individual se usa Solo una.")
+    else:
+        raise ValueError("Tipo de enlace desconocido.")
+
+    if subtitles_enabled and not video_enabled:
+        raise ValueError("Los subtítulos requieren activar Reproducir video.")
+
+    options = []
+    ytdl_options = []
+    if link_type == "playlist":
+        ytdl_options.append("yes-playlist=")
+
+    if not video_enabled:
+        options.extend(["--no-video", "--no-sub"])
+    elif subtitles_enabled:
+        options.append("--sub-auto=fuzzy")
+        ytdl_options.extend(["write-subs=", "write-auto-subs=", "sub-langs=all"])
+    else:
+        options.append("--no-sub")
+
+    if ytdl_options:
+        options.append("--ytdl-raw-options=" + ",".join(ytdl_options))
+
+    if link_type == "playlist":
+        if mode == "shuffle_once":
+            options.extend(["--shuffle", "--loop-playlist=no"])
+        else:
+            options.append("--loop-playlist=inf")
+    else:
+        options.append("--loop-file=no")
+    return options
+
+
+def desktop_escape(value):
+    return value.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+
+
+def desktop_exec_argument(value):
+    if not any(character.isspace() or character in '"\\$`' for character in value):
+        return value
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+    return f'"{escaped}"'
+
+
+def build_artifacts(
+    name,
+    url,
+    video_enabled,
+    subtitles_enabled,
+    mode,
+    bin_dir=OUTPUT_BIN_DIR,
+    desktop_dir=OUTPUT_DESKTOP_DIR,
+    user_bin_dir=INSTALL_BIN_DIR,
+):
+    name = validate_name(name)
+    url = url.strip()
+    link_type = classify_youtube_url(url)
+    slug = safe_slug(name)
+    mpv_options = build_mpv_options(link_type, mode, video_enabled, subtitles_enabled)
+    config = {
+        "name": name,
+        "slug": slug,
+        "url": url,
+        "link_type": link_type,
+        "mode": mode,
+        "video": bool(video_enabled),
+        "subtitles": bool(subtitles_enabled),
+        "mpv_options": mpv_options,
+    }
+    player_script = PLAYER_TEMPLATE.replace(
+        "__CONFIG_JSON__", repr(json.dumps(config, ensure_ascii=False))
+    )
+    player_filename = f"{slug}-mpv.py"
+    lua_filename = f"{slug}-close-to-tray.lua"
+    desktop_filename = f"mpvBajonete-{slug}.desktop"
+    python_path = shutil.which("python3") or "/usr/bin/python3"
+    player_path = Path(bin_dir) / player_filename
+    player_path_value = ":".join(
+        (str(Path(user_bin_dir)), "/usr/local/bin", "/usr/bin", "/bin")
+    )
+    desktop_exec = " ".join(
+        desktop_exec_argument(argument)
+        for argument in (
+            "/usr/bin/env",
+            f"PATH={player_path_value}",
+            python_path,
+            str(player_path),
+        )
+    )
+    desktop_content = "\n".join(
+        [
+            "[Desktop Entry]",
+            "Version=1.0",
+            "Type=Application",
+            f"Name={desktop_escape('mpvBajonete - ' + name)}",
+            f"Comment={desktop_escape('Abre ' + name + ' en mpv y lo mantiene en la bandeja al cerrar')}",
+            f"Exec={desktop_exec}",
+            "Icon=mpvBajonete",
+            "Terminal=false",
+            "StartupNotify=false",
+            "",
+        ]
+    )
+    lua_content = (
+        'mp.add_forced_key_binding("CLOSE_WIN", "mpvBajonete-close-to-tray", function()\n'
+        '    mp.set_property_native("show-in-taskbar", false)\n'
+        '    mp.set_property_native("window-minimized", true)\n'
+        "end)\n"
+    )
+    return {
+        Path(bin_dir) / player_filename: (player_script.encode("utf-8"), 0o755),
+        Path(bin_dir) / lua_filename: (lua_content.encode("utf-8"), 0o644),
+        Path(desktop_dir) / desktop_filename: (desktop_content.encode("utf-8"), 0o755),
+    }
+
+
+def write_artifacts(artifacts, overwrite=False):
+    existing = [path for path in artifacts if path.exists()]
+    if existing and not overwrite:
+        names = ", ".join(str(path) for path in existing)
+        raise FileExistsError(f"Ya existen archivos y no se reemplazaron: {names}")
+
+    staged = []
+    try:
+        for path, (content, mode) in artifacts.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            descriptor, temporary_path = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+            try:
+                with os.fdopen(descriptor, "wb") as output:
+                    output.write(content)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.chmod(temporary_path, mode)
+            except BaseException:
+                try:
+                    os.unlink(temporary_path)
+                except OSError:
+                    pass
+                raise
+            staged.append((Path(temporary_path), path))
+
+        if not overwrite:
+            appeared = [path for _, path in staged if path.exists()]
+            if appeared:
+                raise FileExistsError("Un archivo de destino apareció durante la creación.")
+        for temporary_path, path in staged:
+            os.replace(temporary_path, path)
+    finally:
+        for temporary_path, _ in staged:
+            try:
+                temporary_path.unlink()
+            except OSError:
+                pass
+
+
+def write_artifacts_with_confirmation(artifacts, confirm):
+    existing = []
+    for path in artifacts:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        existing.append(path)
+    if existing and not confirm(existing):
+        return False, existing
+    write_artifacts(artifacts, overwrite=bool(existing))
+    return True, existing
+
+
+def build_launcher_entry(name, url, mode, video_enabled, subtitles_enabled):
+    name = validate_name(name)
+    url = url.strip()
+    link_type = classify_youtube_url(url)
+    video_enabled = bool(video_enabled)
+    subtitles_enabled = bool(subtitles_enabled)
+    build_mpv_options(link_type, mode, video_enabled, subtitles_enabled)
+    return {
+        "name": name,
+        "url": url,
+        "link_type": link_type,
+        "mode": mode,
+        "video": video_enabled,
+        "subtitles": subtitles_enabled,
+        "slug": safe_slug(name),
+    }
+
+
+def validate_launcher_entry(entry):
+    if not isinstance(entry, dict) or set(entry) not in (
+        set(LAUNCHER_ENTRY_FIELDS),
+        set(LAUNCHER_ENTRY_FIELDS) | set(CATALOG_LOCATION_FIELDS),
+    ):
+        raise ValueError("El registro del lanzador no tiene los campos requeridos.")
+    if not isinstance(entry["name"], str) or validate_name(entry["name"]) != entry["name"]:
+        raise ValueError("El nombre del registro no es válido o no está normalizado.")
+    if not isinstance(entry["url"], str) or not entry["url"].strip() or entry["url"] != entry["url"].strip():
+        raise ValueError("La URL del registro no es válida o no está normalizada.")
+    if not isinstance(entry["mode"], str):
+        raise ValueError("El modo de reproducción del registro no es válido.")
+    if type(entry["video"]) is not bool or type(entry["subtitles"]) is not bool:
+        raise ValueError("Las opciones de video y subtítulos deben ser booleanas.")
+
+    link_type = classify_youtube_url(entry["url"])
+    if entry["link_type"] != link_type:
+        raise ValueError("El tipo de enlace del registro no coincide con su URL.")
+    build_mpv_options(link_type, entry["mode"], entry["video"], entry["subtitles"])
+    if not isinstance(entry["slug"], str) or entry["slug"] != safe_slug(entry["name"]):
+        raise ValueError("El identificador del registro no coincide con su nombre.")
+    return {field: entry[field] for field in LAUNCHER_ENTRY_FIELDS}
+
+
+def _validate_catalog_directory(value, field):
+    if not isinstance(value, str):
+        raise ValueError(f"La carpeta {field} del catálogo no es válida.")
+    try:
+        path = Path(value).expanduser()
+    except (TypeError, ValueError, OSError) as error:
+        raise ValueError(f"La carpeta {field} del catálogo no es válida.") from error
+    if not path.is_absolute():
+        raise ValueError(f"La carpeta {field} del catálogo debe ser absoluta.")
+    return str(path)
+
+
+def _catalog_record(entry, bin_dir, desktop_dir):
+    entry = validate_launcher_entry(entry)
+    return {
+        **entry,
+        "bin_dir": _validate_catalog_directory(str(Path(bin_dir).expanduser()), "bin_dir"),
+        "desktop_dir": _validate_catalog_directory(
+            str(Path(desktop_dir).expanduser()), "desktop_dir"
+        ),
+    }
+
+
+def _registered_desktop_path(slug, desktop_dir):
+    desktop_dir = Path(desktop_dir)
+    candidates = (
+        desktop_dir / f"{slug}.desktop",
+        desktop_dir / f"mpvBajonete-{slug}.desktop",
+    )
+    existing = []
+    for path in candidates:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        existing.append(path)
+    if len(existing) > 1:
+        raise ValueError(
+            f"Hay dos accesos posibles para el lanzador y no se tocarán: {existing[0]} y {existing[1]}"
+        )
+    return existing[0] if existing else candidates[1]
+
+
+def launcher_artifact_paths(entry, bin_dir=None, desktop_dir=None):
+    validated = validate_launcher_entry(entry)
+    if bin_dir is None:
+        bin_dir = entry.get("bin_dir", OUTPUT_BIN_DIR)
+    if desktop_dir is None:
+        desktop_dir = entry.get("desktop_dir", OUTPUT_DESKTOP_DIR)
+    bin_dir = Path(
+        _validate_catalog_directory(str(Path(bin_dir).expanduser()), "bin_dir")
+    )
+    desktop_dir = Path(
+        _validate_catalog_directory(
+            str(Path(desktop_dir).expanduser()), "desktop_dir"
+        )
+    )
+    paths = _artifact_paths_for_slug(validated["slug"], bin_dir, desktop_dir)
+    paths["desktop"] = _registered_desktop_path(validated["slug"], desktop_dir)
+    return paths
+
+
+def _artifact_paths_for_slug(slug, bin_dir, desktop_dir, desktop_filename=None):
+    if not isinstance(slug, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug):
+        raise ValueError("El identificador del lanzador no es seguro.")
+    if desktop_filename is None:
+        desktop_filename = f"mpvBajonete-{slug}.desktop"
+    if desktop_filename not in {f"{slug}.desktop", f"mpvBajonete-{slug}.desktop"}:
+        raise ValueError("El nombre del acceso de escritorio no es compatible.")
+    return {
+        "player": Path(bin_dir) / f"{slug}-mpv.py",
+        "lua": Path(bin_dir) / f"{slug}-close-to-tray.lua",
+        "desktop": Path(desktop_dir) / desktop_filename,
+    }
+
+
+def validate_catalog(data):
+    if not isinstance(data, dict) or set(data) != {"schema_version", "launchers"}:
+        raise ValueError("El catálogo no tiene el formato esperado.")
+    if type(data["schema_version"]) is not int or data["schema_version"] not in {
+        LEGACY_CATALOG_SCHEMA_VERSION,
+        CATALOG_SCHEMA_VERSION,
+    }:
+        raise ValueError(f"La versión del catálogo no es compatible: {data['schema_version']}.")
+    if not isinstance(data["launchers"], list):
+        raise ValueError("La lista de lanzadores del catálogo no es válida.")
+
+    if data["schema_version"] == LEGACY_CATALOG_SCHEMA_VERSION:
+        launchers = [
+            _catalog_record(entry, OUTPUT_BIN_DIR, OUTPUT_DESKTOP_DIR)
+            for entry in data["launchers"]
+        ]
+    else:
+        launchers = []
+        expected_fields = set(LAUNCHER_ENTRY_FIELDS) | set(CATALOG_LOCATION_FIELDS)
+        for entry in data["launchers"]:
+            if not isinstance(entry, dict) or set(entry) != expected_fields:
+                raise ValueError("El registro v2 no tiene las carpetas requeridas.")
+            validated = validate_launcher_entry(entry)
+            launchers.append(
+                {
+                    **validated,
+                    "bin_dir": _validate_catalog_directory(entry["bin_dir"], "bin_dir"),
+                    "desktop_dir": _validate_catalog_directory(
+                        entry["desktop_dir"], "desktop_dir"
+                    ),
+                }
+            )
+    slugs = [entry["slug"] for entry in launchers]
+    if len(slugs) != len(set(slugs)):
+        raise ValueError("El catálogo contiene identificadores de lanzador duplicados.")
+    return launchers
+
+
+def save_catalog(launchers, catalog_path=CATALOG_PATH):
+    catalog_path = Path(catalog_path)
+    data = validate_catalog(
+        {"schema_version": CATALOG_SCHEMA_VERSION, "launchers": launchers}
+    )
+    serialized = json.dumps(
+        {"schema_version": CATALOG_SCHEMA_VERSION, "launchers": data},
+        ensure_ascii=False,
+        indent=2,
+    ) + "\n"
+    catalog_path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{catalog_path.name}.", dir=catalog_path.parent
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            output.write(serialized)
+            output.flush()
+            os.fsync(output.fileno())
+        os.chmod(temporary_path, 0o600)
+        os.replace(temporary_path, catalog_path)
+    finally:
+        try:
+            temporary_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _is_regular_file(path):
+    try:
+        return stat.S_ISREG(Path(path).lstat().st_mode)
+    except OSError:
+        return False
+
+
+def _read_legacy_player_config(player_path, expected_slug):
+    if not _is_regular_file(player_path):
+        raise ValueError("El script esperado no es un archivo regular.")
+    try:
+        script = Path(player_path).read_text(encoding="utf-8")
+    except UnicodeError as error:
+        raise ValueError("El script no contiene texto UTF-8 válido.") from error
+    if len(script) > 256 * 1024:
+        raise ValueError("El script heredado supera el tamaño admitido.")
+    try:
+        tree = ast.parse(script, filename=str(player_path))
+    except SyntaxError as error:
+        raise ValueError("El script no tiene sintaxis del formato generado.") from error
+    assignments = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "CONFIG" for target in node.targets)
+    ]
+    if len(assignments) != 1:
+        raise ValueError("El script no contiene una configuración única y reconocible.")
+    value = assignments[0].value
+    if not (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Attribute)
+        and isinstance(value.func.value, ast.Name)
+        and value.func.value.id == "json"
+        and value.func.attr == "loads"
+        and len(value.args) == 1
+        and not value.keywords
+        and isinstance(value.args[0], ast.Constant)
+        and isinstance(value.args[0].value, str)
+    ):
+        raise ValueError("La configuración del script no coincide con el formato generado.")
+
+    config = json.loads(value.args[0].value)
+    if not isinstance(config, dict) or tuple(config) != PLAYER_CONFIG_FIELDS:
+        raise ValueError("La configuración del script no contiene los campos esperados.")
+    record = validate_launcher_entry(
+        {field: config[field] for field in LAUNCHER_ENTRY_FIELDS}
+    )
+    expected_options = build_mpv_options(
+        record["link_type"], record["mode"], record["video"], record["subtitles"]
+    )
+    if config["mpv_options"] != expected_options or record["slug"] != expected_slug:
+        raise ValueError("La configuración del script no coincide con sus archivos.")
+    expected_script = PLAYER_TEMPLATE.replace(
+        "__CONFIG_JSON__", repr(json.dumps(config, ensure_ascii=False))
+    )
+    previous_template = PLAYER_TEMPLATE.replace(
+        'new_from_icon_name("mpvBajonete")', 'new_from_icon_name("mpv")'
+    )
+    previous_script = previous_template.replace(
+        "__CONFIG_JSON__", repr(json.dumps(config, ensure_ascii=False))
+    )
+    if script not in {expected_script, previous_script}:
+        raise ValueError("El contenido del script no coincide con el formato generado.")
+    return record
+
+
+def _verify_legacy_desktop(desktop_path, entry, script_path, user_bin_dir):
+    if not _is_regular_file(desktop_path):
+        raise ValueError("El acceso de escritorio no es un archivo regular.")
+    parser = configparser.RawConfigParser(interpolation=None, strict=True)
+    try:
+        parser.read_string(Path(desktop_path).read_text(encoding="utf-8"))
+    except (configparser.Error, UnicodeError) as error:
+        raise ValueError("El acceso no tiene el formato de un lanzador generado.") from error
+    if parser.sections() != ["Desktop Entry"]:
+        raise ValueError("El acceso no tiene una única sección Desktop Entry.")
+    desktop = parser["Desktop Entry"]
+    required_keys = {
+        "version",
+        "type",
+        "name",
+        "comment",
+        "exec",
+        "icon",
+        "terminal",
+        "startupnotify",
+    }
+    if set(desktop) != required_keys:
+        raise ValueError("El acceso contiene campos inesperados o incompletos.")
+    expected_comment = desktop_escape(
+        "Abre " + entry["name"] + " en mpv y lo mantiene en la bandeja al cerrar"
+    )
+    if (
+        desktop["version"] != "1.0"
+        or desktop["type"] != "Application"
+        or desktop["name"]
+        not in {
+            desktop_escape(entry["name"]),
+            desktop_escape("mpvBajonete - " + entry["name"]),
+        }
+        or desktop["comment"] != expected_comment
+        or desktop["icon"] not in {"mpv", "mpvBajonete"}
+        or desktop["terminal"] != "false"
+        or desktop["startupnotify"] != "false"
+    ):
+        raise ValueError("Los campos del acceso no coinciden con un lanzador generado.")
+
+    arguments = shlex.split(desktop["exec"], posix=True)
+    expected_path = f"PATH={Path(user_bin_dir)}:/usr/local/bin:/usr/bin:/bin"
+    if (
+        len(arguments) != 4
+        or arguments[0] != "/usr/bin/env"
+        or arguments[1] != expected_path
+        or not Path(arguments[2]).is_absolute()
+        or Path(arguments[2]).name != "python3"
+        or arguments[3] != str(script_path)
+    ):
+        raise ValueError("El comando del acceso no apunta al script esperado.")
+
+
+def discover_legacy_launchers(
+    bin_dir=OUTPUT_BIN_DIR,
+    desktop_dir=OUTPUT_DESKTOP_DIR,
+    user_bin_dir=INSTALL_BIN_DIR,
+):
+    bin_dir = Path(bin_dir)
+    desktop_dir = Path(desktop_dir)
+    found = []
+    try:
+        desktop_paths = sorted(desktop_dir.glob("*.desktop"))
+    except OSError:
+        return found
+
+    found = {}
+    for desktop_path in desktop_paths:
+        stem = desktop_path.stem
+        slug_candidates = [stem]
+        prefix = "mpvBajonete-"
+        if stem.startswith(prefix):
+            slug_candidates.append(stem[len(prefix):])
+        for slug in dict.fromkeys(slug_candidates):
+            if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug):
+                continue
+            try:
+                registered_desktop = _registered_desktop_path(slug, desktop_dir)
+                if registered_desktop != desktop_path:
+                    continue
+                paths = _artifact_paths_for_slug(
+                    slug, bin_dir, desktop_dir, desktop_path.name
+                )
+                entry = _read_legacy_player_config(paths["player"], slug)
+                if not _is_regular_file(paths["lua"]):
+                    continue
+                artifacts = build_artifacts(
+                    entry["name"],
+                    entry["url"],
+                    entry["video"],
+                    entry["subtitles"],
+                    entry["mode"],
+                    bin_dir=bin_dir,
+                    desktop_dir=desktop_dir,
+                    user_bin_dir=user_bin_dir,
+                )
+                if paths["lua"].read_bytes() != artifacts[paths["lua"]][0]:
+                    continue
+                _verify_legacy_desktop(
+                    desktop_path, entry, paths["player"], user_bin_dir
+                )
+                found[slug] = _catalog_record(entry, bin_dir, desktop_dir)
+                break
+            except (OSError, ValueError, UnicodeError, SyntaxError, configparser.Error):
+                continue
+    return list(found.values())
+
+
+def load_catalog(
+    catalog_path=CATALOG_PATH,
+    bin_dir=OUTPUT_BIN_DIR,
+    desktop_dir=OUTPUT_DESKTOP_DIR,
+    user_bin_dir=INSTALL_BIN_DIR,
+):
+    catalog_path = Path(catalog_path)
+    needs_save = False
+    try:
+        content = catalog_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        launchers = []
+        needs_save = True
+    else:
+        try:
+            data = json.loads(content)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"El catálogo {catalog_path} contiene JSON inválido: {error}") from error
+        launchers = validate_catalog(data)
+        needs_save = data["schema_version"] == LEGACY_CATALOG_SCHEMA_VERSION
+
+    known_slugs = {entry["slug"] for entry in launchers}
+    scan_locations = list(
+        dict.fromkeys(
+            (
+                (Path(OUTPUT_BIN_DIR), Path(OUTPUT_DESKTOP_DIR)),
+                (Path(bin_dir), Path(desktop_dir)),
+            )
+        )
+    )
+    for scan_bin_dir, scan_desktop_dir in scan_locations:
+        for entry in discover_legacy_launchers(
+            scan_bin_dir, scan_desktop_dir, user_bin_dir
+        ):
+            if entry["slug"] in known_slugs:
+                continue
+            launchers.append(entry)
+            known_slugs.add(entry["slug"])
+            needs_save = True
+    if needs_save:
+        save_catalog(launchers, catalog_path)
+    return launchers
+
+
+def register_launcher_entry(
+    entry,
+    catalog_path=CATALOG_PATH,
+    bin_dir=OUTPUT_BIN_DIR,
+    desktop_dir=OUTPUT_DESKTOP_DIR,
+    user_bin_dir=INSTALL_BIN_DIR,
+):
+    entry = _catalog_record(entry, bin_dir, desktop_dir)
+    launchers = load_catalog(catalog_path, bin_dir, desktop_dir, user_bin_dir)
+    updated = False
+    for index, registered in enumerate(launchers):
+        if registered["slug"] == entry["slug"]:
+            launchers[index] = entry
+            updated = True
+            break
+    if not updated:
+        launchers.append(entry)
+    save_catalog(launchers, catalog_path)
+    return launchers
+
+
+def unregister_launcher_entry(
+    slug,
+    catalog_path=CATALOG_PATH,
+    bin_dir=OUTPUT_BIN_DIR,
+    desktop_dir=OUTPUT_DESKTOP_DIR,
+    user_bin_dir=INSTALL_BIN_DIR,
+):
+    if not isinstance(slug, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug):
+        raise ValueError("El identificador del lanzador no es seguro.")
+    launchers = load_catalog(catalog_path, bin_dir, desktop_dir, user_bin_dir)
+    remaining = [entry for entry in launchers if entry["slug"] != slug]
+    save_catalog(remaining, catalog_path)
+    return remaining
+
+
+def verify_registered_artifacts(
+    entry,
+    bin_dir=None,
+    desktop_dir=None,
+    user_bin_dir=INSTALL_BIN_DIR,
+):
+    validated_entry = validate_launcher_entry(entry)
+    paths = launcher_artifact_paths(entry, bin_dir, desktop_dir)
+    expected = build_artifacts(
+        validated_entry["name"],
+        validated_entry["url"],
+        validated_entry["video"],
+        validated_entry["subtitles"],
+        validated_entry["mode"],
+        bin_dir=paths["player"].parent,
+        desktop_dir=paths["desktop"].parent,
+        user_bin_dir=user_bin_dir,
+    )
+    existing = []
+    for key, path in paths.items():
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(mode):
+            raise ValueError(f"El destino no es un archivo regular y no se tocará: {path}")
+        _verify_artifact_content(
+            key,
+            path,
+            validated_entry,
+            paths["player"],
+            user_bin_dir,
+            expected[paths["lua"]][0],
+        )
+        existing.append(path)
+    return paths, existing
+
+
+def _verify_artifact_content(key, path, entry, script_path, user_bin_dir, expected_lua):
+    if not _is_regular_file(path):
+        raise ValueError(f"El archivo no es regular y no se tocará: {path}")
+    if key == "player":
+        actual_entry = _read_legacy_player_config(path, entry["slug"])
+        if actual_entry != entry:
+            raise ValueError(f"La configuración del script no coincide con el catálogo: {path}")
+    elif key == "lua":
+        if Path(path).read_bytes() != expected_lua:
+            raise ValueError(f"El archivo Lua no coincide con el formato generado: {path}")
+    elif key == "desktop":
+        _verify_legacy_desktop(path, entry, script_path, user_bin_dir)
+
+
+def regenerate_registered_artifacts(
+    entry,
+    confirm,
+    bin_dir=OUTPUT_BIN_DIR,
+    desktop_dir=OUTPUT_DESKTOP_DIR,
+    user_bin_dir=INSTALL_BIN_DIR,
+    catalog_path=CATALOG_PATH,
+):
+    registered_entry = entry
+    entry = validate_launcher_entry(entry)
+    source_paths, source_existing = verify_registered_artifacts(
+        registered_entry, user_bin_dir=user_bin_dir
+    )
+    destination_paths = _artifact_paths_for_slug(entry["slug"], bin_dir, desktop_dir)
+    artifacts = build_artifacts(
+        entry["name"],
+        entry["url"],
+        entry["video"],
+        entry["subtitles"],
+        entry["mode"],
+        bin_dir=bin_dir,
+        desktop_dir=desktop_dir,
+        user_bin_dir=user_bin_dir,
+    )
+    destination_existing = []
+    for key, path in destination_paths.items():
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(mode):
+            raise ValueError(f"El destino no es un archivo regular y no se tocará: {path}")
+        _verify_artifact_content(
+            key,
+            path,
+            entry,
+            destination_paths["player"],
+            user_bin_dir,
+            artifacts[destination_paths["lua"]][0],
+        )
+        destination_existing.append(path)
+
+    confirmation_paths = {
+        **{f"Origen {key}": path for key, path in source_paths.items()},
+        **{f"Destino {key}": path for key, path in destination_paths.items()},
+    }
+    if not confirm(confirmation_paths, source_existing + destination_existing):
+        return None
+    write_artifacts(artifacts, overwrite=bool(destination_existing))
+    register_launcher_entry(
+        entry,
+        catalog_path=catalog_path,
+        bin_dir=bin_dir,
+        desktop_dir=desktop_dir,
+        user_bin_dir=user_bin_dir,
+    )
+
+    destination_files = set(destination_paths.values())
+    for key, path in source_paths.items():
+        if path not in source_existing or path in destination_files:
+            continue
+        _verify_artifact_content(
+            key,
+            path,
+            entry,
+            source_paths["player"],
+            user_bin_dir,
+            build_artifacts(
+                entry["name"],
+                entry["url"],
+                entry["video"],
+                entry["subtitles"],
+                entry["mode"],
+                bin_dir=source_paths["player"].parent,
+                desktop_dir=source_paths["desktop"].parent,
+                user_bin_dir=user_bin_dir,
+            )[source_paths["lua"]][0],
+        )
+        path.unlink()
+    return destination_paths, source_existing
+
+
+def delete_registered_artifacts(
+    entry,
+    confirm,
+    bin_dir=None,
+    desktop_dir=None,
+    user_bin_dir=INSTALL_BIN_DIR,
+):
+    validated_entry = validate_launcher_entry(entry)
+    paths, existing = verify_registered_artifacts(
+        entry, bin_dir, desktop_dir, user_bin_dir
+    )
+    if not confirm(paths, existing):
+        return None
+    for path in existing:
+        key = next(key for key, candidate in paths.items() if candidate == path)
+        expected = build_artifacts(
+            validated_entry["name"],
+            validated_entry["url"],
+            validated_entry["video"],
+            validated_entry["subtitles"],
+            validated_entry["mode"],
+            bin_dir=paths["player"].parent,
+            desktop_dir=paths["desktop"].parent,
+            user_bin_dir=user_bin_dir,
+        )
+        _verify_artifact_content(
+            key,
+            path,
+            validated_entry,
+            paths["player"],
+            user_bin_dir,
+            expected[paths["lua"]][0],
+        )
+        path.unlink()
+    return paths, existing
+
+
+def run_gui():
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+
+    class GeneratorWindow(Gtk.Window):
+        def __init__(self):
+            super().__init__(title=APP_NAME)
+            self.set_border_width(18)
+            self.set_default_size(600, 540)
+            self.set_position(Gtk.WindowPosition.CENTER)
+            self.current_link_type = None
+            settings = load_settings()
+            self.bin_dir = settings["bin_dir"]
+            self.desktop_dir = settings["desktop_dir"]
+
+            content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            self.add(content)
+
+            heading = Gtk.Label()
+            heading.set_markup("<b>Crear un reproductor de YouTube</b>")
+            heading.set_xalign(0)
+            content.pack_start(heading, False, False, 0)
+
+            content.pack_start(Gtk.Label(label="Nombre del lanzador del escritorio", xalign=0), False, False, 0)
+            self.name_entry = Gtk.Entry()
+            self.name_entry.set_placeholder_text("Ej.: Mi playlist")
+            content.pack_start(self.name_entry, False, False, 0)
+            self.name_status_label = Gtk.Label(label="", xalign=0)
+            self.name_status_label.set_line_wrap(True)
+            content.pack_start(self.name_status_label, False, False, 0)
+
+            content.pack_start(Gtk.Label(label="URL de YouTube", xalign=0), False, False, 0)
+            self.url_entry = Gtk.Entry()
+            self.url_entry.set_placeholder_text("https://www.youtube.com/playlist?list=…")
+            content.pack_start(self.url_entry, False, False, 0)
+
+            self.detected_label = Gtk.Label(label="Pega una URL para detectar video o playlist", xalign=0)
+            content.pack_start(self.detected_label, False, False, 0)
+
+            self.video_check = Gtk.CheckButton.new_with_label("Reproducir video")
+            content.pack_start(self.video_check, False, False, 0)
+            self.subtitles_check = Gtk.CheckButton.new_with_label("Cargar subtítulos disponibles automáticamente")
+            self.subtitles_check.set_sensitive(False)
+            content.pack_start(self.subtitles_check, False, False, 0)
+
+            mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            mode_row.pack_start(Gtk.Label(label="Modo de reproducción", xalign=0), False, False, 0)
+            self.mode_combo = Gtk.ComboBoxText.new()
+            self.mode_combo.set_sensitive(False)
+            mode_row.pack_start(self.mode_combo, True, True, 0)
+            content.pack_start(mode_row, False, False, 0)
+
+            folder_rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            bin_folder_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            bin_folder_row.pack_start(
+                Gtk.Label(label="Carpeta de scripts y Lua", xalign=0), True, True, 0
+            )
+            bin_folder_button = Gtk.Button.new_with_label("Elegir carpeta…")
+            bin_folder_button.connect("clicked", self.choose_output_directory, "bin_dir")
+            bin_folder_row.pack_end(bin_folder_button, False, False, 0)
+            folder_rows.pack_start(bin_folder_row, False, False, 0)
+
+            desktop_folder_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            desktop_folder_row.pack_start(
+                Gtk.Label(label="Carpeta de accesos .desktop", xalign=0), True, True, 0
+            )
+            desktop_folder_button = Gtk.Button.new_with_label("Elegir carpeta…")
+            desktop_folder_button.connect(
+                "clicked", self.choose_output_directory, "desktop_dir"
+            )
+            desktop_folder_row.pack_end(desktop_folder_button, False, False, 0)
+            folder_rows.pack_start(desktop_folder_row, False, False, 0)
+            content.pack_start(folder_rows, False, False, 0)
+
+            self.output_label = Gtk.Label(label="", xalign=0)
+            self.output_label.set_line_wrap(True)
+            content.pack_start(self.output_label, False, False, 0)
+            self.update_output_label()
+
+            buttons = Gtk.ButtonBox(orientation=Gtk.Orientation.HORIZONTAL)
+            buttons.set_layout(Gtk.ButtonBoxStyle.END)
+            self.manage_button = Gtk.Button.new_with_label("Administrar lanzadores")
+            self.manage_button.connect("clicked", self.manage_launchers)
+            buttons.add(self.manage_button)
+            self.create_button = Gtk.Button.new_with_label("Crear lanzador")
+            self.create_button.set_sensitive(False)
+            self.create_button.set_can_default(True)
+            self.create_button.connect("clicked", self.create_launcher)
+            buttons.add(self.create_button)
+            close_button = Gtk.Button.new_with_label("Cerrar")
+            close_button.connect("clicked", lambda *_args: Gtk.main_quit())
+            buttons.add(close_button)
+            content.pack_end(buttons, False, False, 0)
+
+            self.name_entry.connect("changed", self.refresh)
+            self.url_entry.connect("changed", self.refresh)
+            self.video_check.connect("toggled", self.on_video_toggled)
+            self.url_entry.grab_focus()
+
+        def update_output_label(self):
+            self.output_label.set_text(
+                f"Scripts y Lua: {self.bin_dir}\nAccesos .desktop: {self.desktop_dir}"
+            )
+
+        def choose_output_directory(self, _button, setting_key):
+            titles = {
+                "bin_dir": "Elegir carpeta para scripts y Lua",
+                "desktop_dir": "Elegir carpeta para accesos .desktop",
+            }
+            current_directory = getattr(self, setting_key)
+            dialog = Gtk.FileChooserDialog(
+                title=titles[setting_key],
+                transient_for=self,
+                action=Gtk.FileChooserAction.SELECT_FOLDER,
+            )
+            dialog.add_buttons(
+                "Cancelar",
+                Gtk.ResponseType.CANCEL,
+                "Seleccionar",
+                Gtk.ResponseType.ACCEPT,
+            )
+            dialog.set_current_folder(str(current_directory))
+            response = dialog.run()
+            selected_directory = dialog.get_filename() if response == Gtk.ResponseType.ACCEPT else None
+            dialog.destroy()
+            if selected_directory is None:
+                return
+
+            updated_settings = {
+                "bin_dir": self.bin_dir,
+                "desktop_dir": self.desktop_dir,
+            }
+            updated_settings[setting_key] = Path(selected_directory)
+            try:
+                saved_settings = save_settings(updated_settings)
+            except (OSError, ValueError) as error:
+                self.show_message(
+                    Gtk.MessageType.ERROR,
+                    "No se pudo guardar la carpeta",
+                    f"Las preferencias anteriores se conservaron.\n\nDetalle técnico: {error}",
+                )
+                return
+            self.bin_dir = saved_settings["bin_dir"]
+            self.desktop_dir = saved_settings["desktop_dir"]
+            self.update_output_label()
+
+        def on_video_toggled(self, *_args):
+            self.subtitles_check.set_sensitive(self.video_check.get_active())
+            if not self.video_check.get_active():
+                self.subtitles_check.set_active(False)
+
+        def refresh(self, *_args):
+            try:
+                link_type = classify_youtube_url(self.url_entry.get_text())
+                status = "Playlist detectada" if link_type == "playlist" else "Video detectado"
+                if link_type != self.current_link_type:
+                    self.mode_combo.remove_all()
+                    if link_type == "playlist":
+                        self.mode_combo.append("shuffle_once", "Aleatorio (una pasada)")
+                        self.mode_combo.append("repeat_playlist", "Repetir lista")
+                        self.mode_combo.set_active_id("shuffle_once")
+                    else:
+                        self.mode_combo.append("once", "Solo una")
+                        self.mode_combo.set_active_id("once")
+                    self.current_link_type = link_type
+                self.mode_combo.set_sensitive(True)
+            except ValueError as error:
+                status = str(error)
+                self.current_link_type = None
+                self.mode_combo.remove_all()
+                self.mode_combo.set_sensitive(False)
+            self.detected_label.set_text(status)
+            try:
+                validate_name(self.name_entry.get_text())
+                self.name_status_label.set_text("")
+                valid_name = True
+            except ValueError as error:
+                self.name_status_label.set_text(str(error))
+                valid_name = False
+            self.create_button.set_sensitive(valid_name and self.current_link_type is not None)
+
+        def ask_before_replace(self, paths):
+            dialog = Gtk.MessageDialog(
+                transient_for=self,
+                modal=True,
+                message_type=Gtk.MessageType.WARNING,
+                buttons=Gtk.ButtonsType.YES_NO,
+                text="Ya existen archivos para este nombre.",
+            )
+            dialog.format_secondary_text(
+                "Se reemplazarían estos archivos. Si cancelas, no se modificará ninguno:\n"
+                + "\n".join(str(path) for path in paths)
+            )
+            dialog.set_default_response(Gtk.ResponseType.NO)
+            response = dialog.run()
+            dialog.destroy()
+            return response == Gtk.ResponseType.YES
+
+        def ask_manager_confirmation(self, title, body, parent):
+            dialog = Gtk.MessageDialog(
+                transient_for=parent,
+                modal=True,
+                message_type=Gtk.MessageType.WARNING,
+                buttons=Gtk.ButtonsType.YES_NO,
+                text=title,
+            )
+            dialog.format_secondary_text(body)
+            dialog.set_default_response(Gtk.ResponseType.NO)
+            response = dialog.run()
+            dialog.destroy()
+            return response == Gtk.ResponseType.YES
+
+        def show_message(self, message_type, title, body, parent=None):
+            dialog = Gtk.MessageDialog(
+                transient_for=parent or self,
+                modal=True,
+                message_type=message_type,
+                buttons=Gtk.ButtonsType.CLOSE,
+                text=title,
+            )
+            dialog.format_secondary_text(body)
+            dialog.run()
+            dialog.destroy()
+
+        def manage_launchers(self, *_args):
+            try:
+                launchers = load_catalog(
+                    bin_dir=self.bin_dir,
+                    desktop_dir=self.desktop_dir,
+                    user_bin_dir=INSTALL_BIN_DIR,
+                )
+            except (OSError, ValueError) as error:
+                self.show_message(
+                    Gtk.MessageType.ERROR,
+                    "No se pudo cargar el catálogo de lanzadores",
+                    f"El catálogo se conservó para poder revisarlo.\n\nDetalle técnico: {error}",
+                )
+                return
+
+            dialog = Gtk.Dialog(title="Administrar lanzadores", transient_for=self, modal=True)
+            dialog.set_default_size(620, 420)
+            dialog.add_button("Cerrar", Gtk.ResponseType.CLOSE)
+            dialog_box = dialog.get_content_area()
+            dialog_box.set_border_width(12)
+            dialog_box.set_spacing(8)
+            dialog_box.pack_start(
+                Gtk.Label(
+                    label="Selecciona un lanzador para regenerar sus archivos o quitarlo.",
+                    xalign=0,
+                ),
+                False,
+                False,
+                0,
+            )
+
+            empty_label = Gtk.Label(label="No hay lanzadores registrados.", xalign=0)
+            dialog_box.pack_start(empty_label, False, False, 0)
+            scrolled = Gtk.ScrolledWindow()
+            scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+            launcher_list = Gtk.ListBox()
+            launcher_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+            scrolled.add(launcher_list)
+            dialog_box.pack_start(scrolled, True, True, 0)
+
+            actions = Gtk.ButtonBox(orientation=Gtk.Orientation.HORIZONTAL)
+            actions.set_layout(Gtk.ButtonBoxStyle.END)
+            regenerate_button = Gtk.Button.new_with_label("Regenerar")
+            delete_button = Gtk.Button.new_with_label("Eliminar")
+            regenerate_button.set_sensitive(False)
+            delete_button.set_sensitive(False)
+            actions.add(regenerate_button)
+            actions.add(delete_button)
+            dialog_box.pack_start(actions, False, False, 0)
+
+            def update_action_buttons(*_args):
+                selected = launcher_list.get_selected_row() is not None
+                regenerate_button.set_sensitive(selected)
+                delete_button.set_sensitive(selected)
+
+            def populate_list():
+                for row in launcher_list.get_children():
+                    launcher_list.remove(row)
+                for entry in launchers:
+                    link_label = "Video" if entry["link_type"] == "video" else "Playlist"
+                    label = Gtk.Label(
+                        label=f"{entry['name']} — {link_label} — {entry['url']}", xalign=0
+                    )
+                    label.set_line_wrap(True)
+                    row = Gtk.ListBoxRow()
+                    row.add(label)
+                    launcher_list.add(row)
+                empty_label.set_visible(not launchers)
+                scrolled.set_visible(bool(launchers))
+                launcher_list.show_all()
+                update_action_buttons()
+
+            def selected_launcher():
+                row = launcher_list.get_selected_row()
+                if row is None:
+                    return None, None
+                index = row.get_index()
+                return index, launchers[index]
+
+            def show_admin_error(title, message, error):
+                self.show_message(
+                    Gtk.MessageType.ERROR,
+                    title,
+                    f"{message}\n\nDetalle técnico: {error}",
+                    parent=dialog,
+                )
+
+            def regenerate_selected(_button):
+                _index, entry = selected_launcher()
+                if entry is None:
+                    return
+
+                def confirm_regeneration(paths, existing):
+                    action = (
+                        "Se actualizarán los destinos verificados; después de guardar el catálogo, "
+                        "se retirarán los archivos antiguos verificados."
+                        if existing
+                        else "No hay archivos de origen; se crearán los archivos en los destinos indicados."
+                    )
+                    return self.ask_manager_confirmation(
+                        "¿Regenerar este lanzador?",
+                        action
+                        + " Si cancelas, no se modificará ningún archivo.\n\n"
+                        + "\n".join(
+                            f"{label}: {path}" for label, path in paths.items()
+                        ),
+                        dialog,
+                    )
+
+                try:
+                    result = regenerate_registered_artifacts(
+                        entry,
+                        confirm_regeneration,
+                        bin_dir=self.bin_dir,
+                        desktop_dir=self.desktop_dir,
+                    )
+                except (OSError, ValueError) as error:
+                    show_admin_error(
+                        "No se pudo regenerar el lanzador",
+                        "Si cancelaste, no se modificó ningún archivo; ante un error, revisa los "
+                        "destinos y archivos de origen antes de reintentar.",
+                        error,
+                    )
+                    return
+                if result is None:
+                    return
+                paths, _existing = result
+                destinations = list(paths.values())
+                launchers[_index] = _catalog_record(
+                    entry, self.bin_dir, self.desktop_dir
+                )
+                populate_list()
+                self.show_message(
+                    Gtk.MessageType.INFO,
+                    "Lanzador regenerado",
+                    "Se guardaron estos archivos:\n" + "\n".join(str(path) for path in destinations),
+                    parent=dialog,
+                )
+
+            def delete_selected(_button):
+                _index, entry = selected_launcher()
+                if entry is None:
+                    return
+
+                def confirm_deletion(paths, existing):
+                    listed_paths = existing or list(paths.values())
+                    action = (
+                        "Se eliminarán los archivos verificados y se quitará el registro del catálogo."
+                        if existing
+                        else "No hay archivos asociados; solo se quitará el registro del catálogo."
+                    )
+                    return self.ask_manager_confirmation(
+                        "¿Eliminar este lanzador?",
+                        action + "\n\n" + "\n".join(str(path) for path in listed_paths),
+                        dialog,
+                    )
+
+                try:
+                    result = delete_registered_artifacts(entry, confirm_deletion)
+                except (OSError, ValueError) as error:
+                    show_admin_error(
+                        "No se pudo completar la eliminación",
+                        "El registro se conserva para que puedas revisar los destinos y reintentar; "
+                        "algunos archivos podrían haberse eliminado.",
+                        error,
+                    )
+                    return
+                if result is None:
+                    return
+                try:
+                    remaining = unregister_launcher_entry(
+                        entry["slug"],
+                        bin_dir=self.bin_dir,
+                        desktop_dir=self.desktop_dir,
+                        user_bin_dir=INSTALL_BIN_DIR,
+                    )
+                except (OSError, ValueError) as error:
+                    show_admin_error(
+                        "Se eliminaron los archivos, pero no se actualizó el catálogo",
+                        "Los archivos verificados se quitaron; el registro antiguo puede seguir visible. "
+                        "Revisa los permisos y vuelve a abrir la administración.",
+                        error,
+                    )
+                    return
+
+                launchers[:] = remaining
+                populate_list()
+                self.show_message(
+                    Gtk.MessageType.INFO,
+                    "Lanzador eliminado",
+                    "Se eliminaron los archivos verificados y se quitó su registro del catálogo.",
+                    parent=dialog,
+                )
+
+            launcher_list.connect("row-selected", update_action_buttons)
+            regenerate_button.connect("clicked", regenerate_selected)
+            delete_button.connect("clicked", delete_selected)
+            populate_list()
+            dialog.show_all()
+            empty_label.set_visible(not launchers)
+            scrolled.set_visible(bool(launchers))
+            dialog.run()
+            dialog.destroy()
+
+        def create_launcher(self, *_args):
+            try:
+                entry = build_launcher_entry(
+                    self.name_entry.get_text(),
+                    self.url_entry.get_text(),
+                    self.mode_combo.get_active_id(),
+                    self.video_check.get_active(),
+                    self.subtitles_check.get_active(),
+                )
+                artifacts = build_artifacts(
+                    self.name_entry.get_text(),
+                    self.url_entry.get_text(),
+                    self.video_check.get_active(),
+                    self.subtitles_check.get_active(),
+                    self.mode_combo.get_active_id(),
+                    bin_dir=self.bin_dir,
+                    desktop_dir=self.desktop_dir,
+                )
+            except ValueError as error:
+                self.show_message(
+                    Gtk.MessageType.ERROR,
+                    "Revisa los datos del lanzador",
+                    f"Corrige el campo indicado e inténtalo de nuevo.\n\nDetalle: {error}",
+                )
+                return
+
+            try:
+                created, existing = write_artifacts_with_confirmation(
+                    artifacts, self.ask_before_replace
+                )
+            except PermissionError as error:
+                self.show_message(
+                    Gtk.MessageType.ERROR,
+                    "No hay permisos para guardar el lanzador",
+                    "Revisa los permisos de las carpetas de destino y vuelve a intentarlo.\n"
+                    "Archivos previstos:\n"
+                    + "\n".join(str(path) for path in artifacts)
+                    + f"\n\nDetalle técnico: {error}",
+                )
+                return
+            except FileExistsError as error:
+                self.show_message(
+                    Gtk.MessageType.WARNING,
+                    "No se reemplazaron los archivos",
+                    "Un archivo de destino apareció o ya existe. Comprueba los archivos y vuelve "
+                    f"a confirmar el reemplazo si corresponde.\n\nDetalle técnico: {error}",
+                )
+                return
+            except OSError as error:
+                self.show_message(
+                    Gtk.MessageType.ERROR,
+                    "No se pudieron guardar todos los archivos",
+                    "Comprueba el espacio disponible y los permisos de las carpetas; si el error "
+                    "ocurrió durante un reemplazo, revisa los destinos antes de volver a intentarlo.\n"
+                    "Destinos previstos:\n"
+                    + "\n".join(str(path) for path in artifacts)
+                    + f"\n\nDetalle técnico: {error}",
+                )
+                return
+
+            if not created:
+                return
+
+            try:
+                register_launcher_entry(
+                    entry,
+                    bin_dir=self.bin_dir,
+                    desktop_dir=self.desktop_dir,
+                    user_bin_dir=INSTALL_BIN_DIR,
+                )
+            except (OSError, ValueError) as error:
+                self.show_message(
+                    Gtk.MessageType.ERROR,
+                    "Se creó el lanzador, pero no se registró",
+                    "Los archivos del lanzador ya se guardaron, pero no se pudo actualizar el "
+                    f"catálogo {CATALOG_PATH}. Revisa sus permisos y su formato; luego vuelve a "
+                    "abrir la administración para intentarlo de nuevo.\n\n"
+                    "Archivos creados:\n"
+                    + "\n".join(str(path) for path in artifacts)
+                    + f"\n\nDetalle técnico: {error}",
+                )
+                return
+
+            self.show_message(
+                Gtk.MessageType.INFO,
+                "Lanzador actualizado" if existing else "Lanzador creado",
+                "Se guardaron estos archivos:\n" + "\n".join(str(path) for path in artifacts),
+            )
+
+    Gtk.init([])
+    window = GeneratorWindow()
+    window.connect("destroy", lambda *_args: Gtk.main_quit())
+    window.show_all()
+    Gtk.main()
+
+
+def build_argument_parser():
+    parser = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description="Genera lanzadores de YouTube para mpv con controles de bandeja.",
+        epilog="Sin opciones, abre la ventana gráfica del generador.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {APP_VERSION}",
+        help="muestra la versión instalada y termina",
+    )
+    return parser
+
+
+def main(argv=None):
+    build_argument_parser().parse_args(argv)
+    try:
+        run_gui()
+    except ImportError as error:
+        raise SystemExit("No está disponible GTK 3 para Python; instala python3-gi y gir1.2-gtk-3.0.") from error
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=mpvBajonete
+Comment=Genera reproductores de YouTube para mpv
+Exec=mpvBajonete
+Icon=mpvBajonete
+Terminal=false
+StartupNotify=true
+Categories=AudioVideo;Audio;Video;
