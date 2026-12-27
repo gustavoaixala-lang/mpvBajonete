@@ -1,8 +1,9 @@
 # mpvBajonete
 
-**Crea accesos independientes en Linux para reproducir vídeos o listas de
-YouTube con mpv.** Cada lanzador funciona desde el menú de aplicaciones y
-permanece disponible en la bandeja del sistema.
+**Hice mpvBajonete porque compartir URLs de YouTube con mpv no siempre
+funciona bien.** La aplicación crea lanzadores para reproducir vídeos o listas
+de YouTube con las opciones correctas, desde el menú de aplicaciones o la
+bandeja del sistema.
 
 ![Ventana principal de mpvBajonete](docs/mpvbajonete-window.png)
 
