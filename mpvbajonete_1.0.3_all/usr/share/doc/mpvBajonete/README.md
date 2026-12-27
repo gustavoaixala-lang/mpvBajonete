@@ -1,9 +1,21 @@
 # mpvBajonete
 
-Generador gráfico de lanzadores independientes de YouTube para mpv. Al cerrar
-la ventana del reproductor, este queda disponible en la bandeja del sistema.
+**Crea accesos independientes en Linux para reproducir vídeos o listas de
+YouTube con mpv.** Cada lanzador funciona desde el menú de aplicaciones y
+permanece disponible en la bandeja del sistema.
+
+![Ventana principal de mpvBajonete](docs/mpvbajonete-window.png)
+
+En vez de abrir YouTube en el navegador y copiar una URL en la terminal,
+mpvBajonete permite guardar un lanzador con nombre propio, formato de
+reproducción y ubicación personal. Cada lanzador puede abrirse, pausarse,
+controlar el volumen y gestionar listas desde el icono de la bandeja.
 
 ## Instalar el paquete
+
+Descarga el paquete
+[`mpvbajonete_1.0.3_all.deb` desde la versión 1.0.3](https://github.com/gustavoaixala-lang/mpvBajonete/releases/tag/v1.0.3)
+o compila e instala desde este repositorio.
 
 Desde la carpeta que contiene el archivo `.deb`, ejecuta:
 
